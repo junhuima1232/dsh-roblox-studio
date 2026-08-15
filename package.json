@@ -1,7 +1,7 @@
 {
   "name": "@dsh-external/dsh-roblox-studio",
-  "version": "0.3.0",
-  "description": "DeepSeek Harness-native Roblox Studio MCP companion: Settings UI listing connected Studio instances, active-instance selection exposed to the agent as runtime context, and pointers to Studio's official Script Sync.",
+  "version": "0.4.0",
+  "description": "DeepSeek Harness-native Roblox Studio MCP companion: Settings UI listing connected Studio instances, active-instance selection exposed to the agent as runtime context, plus live visibility into Studio's official Script Sync and agent guidance for file-first editing.",
   "keywords": [
     "deepseek",
     "deepseek-harness",

@@ -11,7 +11,10 @@ DeepSeek Harness 原生插件：为 `mcp-roblox-studio`（`@deepseek-ai/dsh-mcp-
 - 激活选择通过 `ctx.systemPrompt.context` 注入 Agent 运行时上下文：Agent 会被明确告知在所有 `mcp__roblox__*` 工具调用中使用该 `studio_id`，其他已连接实例不会被误操作；选择失效时会收到告警。
 - 选择持久化在 Settings 提供方（`roblox-studio` 命名空间，通常为 `~/.dsh/settings.yaml`）。
 
-> **关于脚本同步**：磁盘 ↔ Studio 的实时双向脚本同步请使用 Roblox Studio **官方 Script Sync**（资源管理器中右键服务或文件夹 → “Sync to…” 选择本地目录，重开工程自动恢复）。它没有 MCP 编程接口（`InstanceFileSyncService` 只读），无法由插件代为启动，因此本插件不重复实现单向快照式同步；设置页保留一节官方功能指引。
+> **关于脚本同步**：磁盘 ↔ Studio 的实时双向脚本同步请使用 Roblox Studio **官方 Script Sync**（资源管理器中右键服务或文件夹 → “Sync to…” 选择本地目录，重开工程自动恢复）。它没有 MCP 编程接口，无法由插件代为启动，因此本插件不重复实现单向快照式同步，而是围绕它做增值：
+
+- **官方同步状态面板**：设置页通过 `InstanceFileSyncService`（MCP `execute_luau` 可达）实时显示激活实例上处于官方同步的服务/文件夹（同步根）、出错树与查询失败原因，45s 缓存 + 定时/事件刷新。
+- **Agent 文件优先引导**：设置「本地同步目录」后，当激活实例存在同步根时，运行时上下文会告知 Agent——同步范围内的脚本优先直接编辑本地 Rojo 风格文件（`*.server/.client/.local/.legacy.luau`、`文件夹/init.*.luau`），磁盘变更由官方同步实时回写 Studio，比走 MCP 写入更快也更不易冲突。
 
 ## 安装
 
@@ -34,7 +37,8 @@ dsh plugin --profile web add /path/to/dsh-roblox-studio
 | `launcherCommand` | 自动探测 | StudioMCP 启动命令；空 = `~/.dsh/roblox-studio-mcp.cmd` → 最新 `StudioMCP.exe` |
 | `activeStudioId` / `activeStudioLabel` | 空 | 由设置界面维护 |
 | `refreshTimeoutMs` | 20000 | 每次 MCP 请求超时 |
+| `scriptSyncRoot` | 空 | 官方 Script Sync 的本地目录；设置后 Agent 会优先直接编辑同步范围内的本地文件 |
 
 ## 路线
 
-- `/_dsh/roblox-studio/settings`：GET 快照；POST `{action:'refresh'}` / `{action:'activate', studioId, expectedRevision}` / `{action:'clear', expectedRevision}`（同源校验）。
+- `/_dsh/roblox-studio/settings`：GET 快照（含 `scriptSync` 官方同步状态视图）；POST `{action:'refresh'}` / `{action:'activate', studioId, expectedRevision}` / `{action:'clear', expectedRevision}` / `{action:'saveScriptSyncRoot', scriptSyncRoot, expectedRevision}`（同源校验）。

@@ -7,6 +7,7 @@ import { SettingsConflictError } from '@deepseek-ai/dsh-settings'
 import { apply, ROBLOX_STUDIO_SETTINGS_NAMESPACE } from '../lib/index.js'
 import { RobloxStudioWebBackend } from '../lib/web.js'
 import { StudioBridge } from '../lib/studio-bridge.js'
+import { ScriptSyncStatusCache, renderScriptSyncContext } from '../lib/script-sync-status.js'
 
 const stored = {
   revision: 3,
@@ -71,7 +72,8 @@ function fakeReq(method, body, headers = {}) {
 }
 
 const bridge = new StudioBridge({ timeoutMs: 30000 })
-const backend = new RobloxStudioWebBackend(ctx, ROBLOX_STUDIO_SETTINGS_NAMESPACE, bridge, '0.3.0-test')
+const scriptSyncCache = new ScriptSyncStatusCache(bridge)
+const backend = new RobloxStudioWebBackend(ctx, ROBLOX_STUDIO_SETTINGS_NAMESPACE, bridge, '0.4.0-test', scriptSyncCache)
 
 async function call(method, body) {
   const res = fakeRes()
@@ -101,6 +103,35 @@ let studioId
   const text = contextSpec.text()
   if (!text.includes(studioId)) throw new Error('runtime context missing active studio id')
   console.log('[context] ok')
+}
+
+// --- official Script Sync status rides along in the snapshot ---
+{
+  const { status, json } = await call('GET')
+  const view = json.value.scriptSync
+  console.log('[scriptSync view]', status, JSON.stringify(view))
+  if (view.studioId !== studioId) throw new Error('scriptSync view does not track the active studio')
+  if (!Array.isArray(view.roots) || !Array.isArray(view.errored)) throw new Error('scriptSync view missing roots/errored')
+  // with no roots configured the agent context stays silent
+  if (view.roots.length === 0 && view.error === undefined && renderScriptSyncContext(view, '').length !== 0) {
+    throw new Error('context should be empty when no sync roots exist')
+  }
+  if (view.roots.length > 0) {
+    const withRoot = renderScriptSyncContext(view, 'C:\\sync')
+    if (!withRoot.includes(view.roots[0].path) || !withRoot.includes('C:\\sync')) throw new Error('context missing roots or local dir')
+    console.log('[scriptSync context sample]', withRoot.split('\n')[0])
+  }
+}
+
+// --- saveScriptSyncRoot persists and validates ---
+{
+  const { status, json } = await call('POST', { action: 'saveScriptSyncRoot', scriptSyncRoot: 'C:\\Users\\Admin\\Documents\\ROBLOX', expectedRevision: stored.revision })
+  console.log('[saveScriptSyncRoot]', status, 'value =', JSON.stringify(json.value.settings.value.scriptSyncRoot))
+  if (json.value.settings.value.scriptSyncRoot !== 'C:\\Users\\Admin\\Documents\\ROBLOX') throw new Error('scriptSyncRoot did not persist')
+  const bad = await call('POST', { action: 'saveScriptSyncRoot', scriptSyncRoot: 'relative/path', expectedRevision: stored.revision })
+  if (bad.json.error.code !== 'action-failed') throw new Error('expected rejection of relative path')
+  console.log('[saveScriptSyncRoot invalid] ok (relative rejected)')
+  await call('POST', { action: 'saveScriptSyncRoot', scriptSyncRoot: '', expectedRevision: stored.revision })
 }
 
 // --- removed sync actions are rejected → invalid-request ---

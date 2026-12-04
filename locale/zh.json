@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Roblox Studio",
+    "description": "列出通过 Roblox Studio MCP 连接的 Studio 实例，记录 Agent 应当操作的那个实例，并显示该实例的官方脚本同步状态。"
+  }
+}

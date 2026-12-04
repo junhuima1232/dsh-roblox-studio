@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Roblox Studio",
+    "description": "Lists the Roblox Studio instances connected through the Roblox Studio MCP server, records the instance the agent should target, and shows the official Script Sync state of that instance."
+  }
+}

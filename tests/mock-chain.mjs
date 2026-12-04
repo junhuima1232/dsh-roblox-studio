@@ -1,183 +1,215 @@
-// Prerequisite (outside a DSH host, peer deps are not resolvable from this checkout):
-//   mkdir node_modules; mklink /J node_modules\@deepseek-ai <npx-cache>\node_modules\@deepseek-ai
-// Full-chain runtime test with mocked cordis services and a REAL StudioBridge:
-// settings route actions, activation, and runtime-context rendering.
-import { Readable } from 'node:stream'
-import { SettingsConflictError } from '@deepseek-ai/dsh-settings'
-import { apply, ROBLOX_STUDIO_SETTINGS_NAMESPACE } from '../lib/index.js'
-import { RobloxStudioWebBackend } from '../lib/web.js'
-import { StudioBridge } from '../lib/studio-bridge.js'
-import { ScriptSyncStatusCache, renderScriptSyncContext } from '../lib/script-sync-status.js'
+// Host-side contract test with mocked services: the Settings route actions,
+// the active-selection lifecycle, and the agent runtime-context paragraph.
+//
+// Runs on plain Node with no harness packages installed: the web backend
+// detects stale-revision refusals structurally, and the bridge is replaced by
+// an in-memory double, so nothing spawns StudioMCP.
+import assert from 'node:assert/strict'
+import { RobloxStudioWebBackend, SETTINGS_ROUTE, installRobloxStudioWeb } from '../lib/web.js'
+import { renderRuntimeContext } from '../lib/runtime-context.js'
+import { ScriptSyncStatusCache } from '../lib/script-sync-status.js'
 
-const stored = {
-  revision: 3,
-  value: {
-    serverName: 'roblox',
-    launcherCommand: '',
-    activeStudioId: '',
-    activeStudioLabel: '',
-    refreshTimeoutMs: 20000,
-  },
+const NS = 'roblox-studio'
+
+/** Fake Settings service: one descriptor plus revisioned writes. */
+function fakeSettings(initial = {}) {
+  const state = {
+    revision: 3,
+    value: {
+      serverName: 'roblox',
+      launcherCommand: '',
+      activeStudioId: '',
+      activeStudioLabel: '',
+      refreshTimeoutMs: 20000,
+      scriptSyncRoot: '',
+      ...initial,
+    },
+  }
+  return {
+    state,
+    writable: true,
+    describe: () => [{ ns: NS, value: { ...state.value }, revision: state.revision, applies: 'live' }],
+    async update(ns, patch, expectedRevision) {
+      if (ns !== NS) throw new Error(`unknown namespace ${ns}`)
+      if (expectedRevision !== undefined && expectedRevision !== state.revision) {
+        const error = new Error('settings changed since it was read')
+        error.name = 'SettingsConflictError'
+        error.code = 'SETTINGS_CONFLICT'
+        throw error
+      }
+      Object.assign(state.value, patch)
+      state.revision += 1
+    },
+  }
 }
 
-const registered = { ns: undefined }
-let contextSpec
-const injected = []
-
-const settingsService = {
-  writable: true,
-  register: (ns, schema) => {
-    registered.ns = ns
-    stored.value = schema(stored.value) // resolve through the real schemastery Config
-    return { get: () => stored.value, watch: () => () => {} }
-  },
-  describe: () => [{ ns: ROBLOX_STUDIO_SETTINGS_NAMESPACE, value: stored.value, revision: stored.revision }],
-  update: async (ns, patch, expectedRevision) => {
-    if (expectedRevision !== undefined && expectedRevision !== stored.revision) {
-      throw new SettingsConflictError(ns, expectedRevision, stored.revision)
-    }
-    Object.assign(stored.value, patch)
-    stored.revision += 1
-  },
+/** Fake bridge: no child process, deterministic studio list. */
+function fakeBridge(studios = [{ id: 'studio-a', name: 'Place A' }, { id: 'studio-b', name: 'Place B' }]) {
+  let list = studios
+  return {
+    state: 'ready',
+    lastError: undefined,
+    timeoutMs: 20000,
+    listCalls: 0,
+    launcher: { description: 'fake-StudioMCP.exe' },
+    snapshotStudios: () => list,
+    async list(force = false) { this.listCalls += 1; return list },
+    setLauncher() {},
+    setStudios(next) { list = next },
+  }
 }
-
-const ctx = {
-  settings: settingsService,
-  systemPrompt: { context: (spec) => { contextSpec = spec; return () => {} } },
-  logger: { info: () => {}, warn: (...args) => console.log('[warn]', ...args) },
-  inject: (names, fn) => { injected.push(names) },
-}
-
-const dispose = apply(ctx, {})
-console.log('[apply] ok; ns =', registered.ns, '; inject calls =', JSON.stringify(injected))
-
-if (contextSpec.text().length !== 0) throw new Error('context should be empty with no active studio')
-console.log('[context empty] ok')
 
 function fakeRes() {
   const out = { statusCode: 0, headers: {}, body: '' }
   return {
-    setHeader(k, v) { out.headers[k.toLowerCase()] = v },
+    setHeader(key, value) { out.headers[key.toLowerCase()] = value },
     writeHead(status) { out.statusCode = status },
-    end(chunk) { if (chunk) out.body += chunk.toString('utf8'); out.done = true },
+    end(chunk) { if (chunk) out.body += chunk.toString('utf8') },
     out,
   }
 }
 
 function fakeReq(method, body, headers = {}) {
-  const stream = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))])
-  stream.method = method
-  stream.headers = Object.assign({ 'content-type': 'application/json', host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' }, headers)
+  const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
+  const stream = {
+    method,
+    headers: {
+      'content-type': 'application/json',
+      host: '127.0.0.1:53330',
+      origin: 'http://127.0.0.1:53330',
+      'sec-fetch-site': 'same-origin',
+      ...headers,
+    },
+    async *[Symbol.asyncIterator]() { yield* chunks },
+  }
   return stream
 }
 
-const bridge = new StudioBridge({ timeoutMs: 30000 })
-const scriptSyncCache = new ScriptSyncStatusCache(bridge)
-const backend = new RobloxStudioWebBackend(ctx, ROBLOX_STUDIO_SETTINGS_NAMESPACE, bridge, '0.4.0-test', scriptSyncCache)
+const settings = fakeSettings()
+const bridge = fakeBridge()
+const scriptSync = new ScriptSyncStatusCache(bridge)
+const ctx = {
+  settings,
+  logger: { info() {}, warn() {} },
+  inject(names, callback) { callback({ webServer: { register: (route) => { ctx.route = route; return () => {} } }, effect(fn) { fn() } }) },
+}
+const backend = new RobloxStudioWebBackend(ctx, NS, bridge, '0.5.0-test', scriptSync)
 
-async function call(method, body) {
+async function call(method, body, headers) {
   const res = fakeRes()
-  await backend.handle(fakeReq(method, body), res)
+  await backend.handle(fakeReq(method, body, headers), res)
   return { status: res.out.statusCode, json: JSON.parse(res.out.body) }
 }
 
-// --- GET snapshot (real MCP bridge) ---
+let passed = 0
+function ok(label, condition, detail = '') {
+  assert.ok(condition, `${label}${detail ? `: ${detail}` : ''}`)
+  passed += 1
+  console.log(`  ok  ${label}`)
+}
+
+// --- route installation -----------------------------------------------------
+installRobloxStudioWeb(ctx, backend)
+ok('registers the exact Settings route', ctx.route?.kind === 'exact' && ctx.route?.path === SETTINGS_ROUTE)
+
+// --- GET snapshot -----------------------------------------------------------
 {
   const { status, json } = await call('GET')
-  console.log('[GET]', status, 'studios =', JSON.stringify(json.value.studios), 'bridge =', json.value.bridge.state)
-  if (!json.ok || json.value.studios.length === 0) throw new Error('expected live studios in snapshot')
+  ok('GET returns 200', status === 200)
+  ok('GET lists connected studios', json.value.studios.length === 2)
+  ok('GET reports no active instance', json.value.active.studioId === '')
+  ok('GET exposes the settings revision', json.value.settings.revision === settings.state.revision)
 }
 
-let studioId
-// --- POST activate (real studio id) ---
+// --- activate ---------------------------------------------------------------
 {
-  const studios = bridge.snapshotStudios()
-  studioId = studios[studios.length - 1].id
-  const { status, json } = await call('POST', { action: 'activate', studioId, expectedRevision: stored.revision })
-  console.log('[activate]', status, 'active =', JSON.stringify(json.value.active))
-  if (json.value.active.studioId !== studioId) throw new Error('activation did not persist')
+  const { status, json } = await call('POST', { action: 'activate', studioId: 'studio-b', expectedRevision: settings.state.revision })
+  ok('activate returns 200', status === 200)
+  ok('activate persists id', settings.state.value.activeStudioId === 'studio-b')
+  ok('activate captures label', settings.state.value.activeStudioLabel === 'Place B')
+  ok('activate marks the instance connected', json.value.active.stillConnected === true)
+
+  const text = renderRuntimeContext(settings.state.value, bridge, scriptSync.get())
+  ok('runtime context names the active studio', text.includes('studio-b'))
+  ok('runtime context warns about the other instance', text.includes('Place A (studio-a)'))
+  ok('runtime context tells the agent not to target others', /do not target other connected Studio instances/iu.test(text))
 }
 
-// --- runtime context now carries the selection ---
+// --- stale revision ---------------------------------------------------------
 {
-  const text = contextSpec.text()
-  if (!text.includes(studioId)) throw new Error('runtime context missing active studio id')
-  console.log('[context] ok')
+  const { status, json } = await call('POST', { action: 'activate', studioId: 'studio-a', expectedRevision: 0 })
+  ok('stale revision returns 409', status === 409)
+  ok('stale revision reports settings-conflict', json.error.code === 'settings-conflict')
 }
 
-// --- official Script Sync status rides along in the snapshot ---
+// --- unknown studio ---------------------------------------------------------
 {
+  const { status, json } = await call('POST', { action: 'activate', studioId: 'nope', expectedRevision: settings.state.revision })
+  ok('unknown studio returns 400', status === 400)
+  ok('unknown studio reports studio-not-found', json.error.code === 'studio-not-found')
+}
+
+// --- script sync directory --------------------------------------------------
+{
+  const { status } = await call('POST', { action: 'saveScriptSyncRoot', scriptSyncRoot: 'C:\\Users\\you\\Documents\\ROBLOX\\', expectedRevision: settings.state.revision })
+  ok('saveScriptSyncRoot returns 200', status === 200)
+  ok('saveScriptSyncRoot trims the trailing separator', settings.state.value.scriptSyncRoot === 'C:\\Users\\you\\Documents\\ROBLOX')
+
+  const bad = await call('POST', { action: 'saveScriptSyncRoot', scriptSyncRoot: 'relative/path', expectedRevision: settings.state.revision })
+  ok('relative sync root is rejected', bad.status === 400 && bad.json.error.code === 'action-failed')
+}
+
+// --- official Script Sync view ---------------------------------------------
+{
+  // Prime the cache without touching Studio: a fake entry, as a probe would leave it.
+  scriptSync.entry = {
+    studioId: 'studio-b',
+    at: 1_700_000_000_000,
+    roots: [{ path: 'ServerScriptService', className: 'ServerScriptService', status: 'SyncedAsRoot' }],
+    errored: [],
+    error: undefined,
+  }
   const { status, json } = await call('GET')
-  const view = json.value.scriptSync
-  console.log('[scriptSync view]', status, JSON.stringify(view))
-  if (view.studioId !== studioId) throw new Error('scriptSync view does not track the active studio')
-  if (!Array.isArray(view.roots) || !Array.isArray(view.errored)) throw new Error('scriptSync view missing roots/errored')
-  // with no roots configured the agent context stays silent
-  if (view.roots.length === 0 && view.error === undefined && renderScriptSyncContext(view, '').length !== 0) {
-    throw new Error('context should be empty when no sync roots exist')
-  }
-  if (view.roots.length > 0) {
-    const withRoot = renderScriptSyncContext(view, 'C:\\sync')
-    if (!withRoot.includes(view.roots[0].path) || !withRoot.includes('C:\\sync')) throw new Error('context missing roots or local dir')
-    console.log('[scriptSync context sample]', withRoot.split('\n')[0])
-  }
+  ok('GET carries the sync view', status === 200 && json.value.scriptSync.studioId === 'studio-b')
+  ok('sync view lists the synced root', json.value.scriptSync.roots.length === 1)
+  const text = renderRuntimeContext(settings.state.value, bridge, scriptSync.get())
+  ok('runtime context explains Script Sync', text.includes('Official Script Sync is ACTIVE'))
+  ok('runtime context prefers local files under the configured directory', text.includes('C:\\Users\\you\\Documents\\ROBLOX'))
 }
 
-// --- saveScriptSyncRoot persists and validates ---
+// --- stale selection warning ------------------------------------------------
 {
-  const { status, json } = await call('POST', { action: 'saveScriptSyncRoot', scriptSyncRoot: 'C:\\Users\\Admin\\Documents\\ROBLOX', expectedRevision: stored.revision })
-  console.log('[saveScriptSyncRoot]', status, 'value =', JSON.stringify(json.value.settings.value.scriptSyncRoot))
-  if (json.value.settings.value.scriptSyncRoot !== 'C:\\Users\\Admin\\Documents\\ROBLOX') throw new Error('scriptSyncRoot did not persist')
-  const bad = await call('POST', { action: 'saveScriptSyncRoot', scriptSyncRoot: 'relative/path', expectedRevision: stored.revision })
-  if (bad.json.error.code !== 'action-failed') throw new Error('expected rejection of relative path')
-  console.log('[saveScriptSyncRoot invalid] ok (relative rejected)')
-  await call('POST', { action: 'saveScriptSyncRoot', scriptSyncRoot: '', expectedRevision: stored.revision })
+  bridge.setStudios([{ id: 'studio-a', name: 'Place A' }])
+  const text = renderRuntimeContext(settings.state.value, bridge, { studioId: 'studio-b', at: 1, roots: [], errored: [] })
+  ok('runtime context warns that the selection went stale', text.includes('WARNING: the selected studio_id is no longer connected'))
 }
 
-// --- removed sync actions are rejected → invalid-request ---
+// --- clear ------------------------------------------------------------------
 {
-  const { status, json } = await call('POST', { action: 'sync' })
-  console.log('[sync removed]', status, json.error.code)
-  if (json.error.code !== 'invalid-request') throw new Error('expected invalid-request for removed sync action')
+  const { json } = await call('POST', { action: 'clear', expectedRevision: settings.state.revision })
+  ok('clear resets the selection', json.value.active.studioId === '')
+  ok('cleared selection renders no runtime context', renderRuntimeContext(settings.state.value, bridge, scriptSync.get()) === '')
 }
 
-// --- clear the selection ---
+// --- request guards ---------------------------------------------------------
 {
-  const { status, json } = await call('POST', { action: 'clear', expectedRevision: stored.revision })
-  if (!json.ok || json.value.active.studioId !== '') throw new Error('clear did not reset the selection')
-  console.log('[clear] ok')
+  const cross = await call('POST', { action: 'refresh' }, { origin: 'http://evil.example' })
+  ok('cross-origin POST is rejected', cross.status === 403 && cross.json.error.code === 'origin-rejected')
+
+  const badMethod = await call('DELETE')
+  ok('unsupported method returns 405', badMethod.status === 405 && badMethod.json.error.code === 'method-not-allowed')
+
+  const unknown = await call('POST', { action: 'sync' })
+  ok('removed sync action is rejected', unknown.status === 400 && unknown.json.error.code === 'invalid-request')
 }
 
-// --- POST activate unknown studio → 400 studio-not-found ---
+// --- refresh action ---------------------------------------------------------
 {
-  const { status, json } = await call('POST', { action: 'activate', studioId: 'nope', expectedRevision: stored.revision })
-  if (json.error.code !== 'studio-not-found') throw new Error('expected studio-not-found')
-  console.log('[activate unknown] ok')
-}
-
-// --- POST with stale revision → 409 conflict ---
-{
-  const { status, json } = await call('POST', { action: 'activate', studioId, expectedRevision: 0 })
-  if (json.error.code !== 'settings-conflict') throw new Error('expected settings-conflict')
-  console.log('[stale revision] ok')
-}
-
-// --- cross-origin POST → 403 ---
-{
-  const res = fakeRes()
-  await backend.handle(fakeReq('POST', { action: 'refresh' }, { origin: 'http://evil.example', host: '127.0.0.1:3080' }), res)
-  const json = JSON.parse(res.out.body)
-  if (json.error.code !== 'origin-rejected') throw new Error('expected origin-rejected')
-  console.log('[cross-origin] ok')
-}
-
-// --- POST refresh (force re-list) ---
-{
+  const before = bridge.listCalls
   const { status, json } = await call('POST', { action: 'refresh' })
-  console.log('[refresh]', status, 'studios =', json.value.studios.length)
+  ok('refresh returns 200', status === 200)
+  ok('refresh bypasses the bridge cache', bridge.listCalls > before)
+  ok('refresh returns the current list', json.value.studios.length === 1)
 }
 
-dispose()
-bridge.dispose()
-console.log('\nALL MOCK-CHAIN TESTS PASSED')
-setTimeout(() => process.exit(0), 600)
+console.log(`\n${passed} assertions passed`)
